@@ -16,9 +16,19 @@
 #include <variant>
 #include <vector>
 
+// TSan's static runtime defines operator new itself, so there the allocations go uncounted.
+#if defined(__SANITIZE_THREAD__)
+#define ANALYSIS_TEST_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define ANALYSIS_TEST_TSAN 1
+#endif
+#endif
+
 // Every allocation of the program, counted.
 static std::size_t allocations = 0;
 
+#ifndef ANALYSIS_TEST_TSAN
 void* operator new(std::size_t n) {
 	++allocations;
 	if (void* p = std::malloc(n ? n : 1)) { return p; }
@@ -26,6 +36,7 @@ void* operator new(std::size_t n) {
 }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+#endif
 
 static int failures = 0;
 #define CHECK(cond) \
@@ -390,11 +401,15 @@ int main(int argc, char** argv) {
 		};
 		index();
 		const std::size_t terms = buf.size();
-		const std::size_t before = allocations;
+		[[maybe_unused]] const std::size_t before = allocations;
 		for (int i = 0; i < 3; ++i) { index(); }
-		CHECK(allocations == before);
 		CHECK(terms > 30 && buf.size() == terms);
+#ifdef ANALYSIS_TEST_TSAN
+		std::fprintf(stderr, "allocation check: skipped under TSan\n");
+#else
+		CHECK(allocations == before);
 		if (allocations != before) { std::fprintf(stderr, "%zu allocations for %zu terms\n", allocations - before, 3 * terms); }
+#endif
 	}
 
 	std::printf("analysis: %zu vectors, %zu code points: %s\n", vectors, code_points, failures ? "FAILED" : "ok");
