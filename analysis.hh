@@ -21,19 +21,25 @@
  */
 
 // Text to index terms with Xapian TermGenerator's word rules, case folding, stemming
-// strategies, stop strategies, and CJK n-grams. The rules are in README.md.
+// strategies, stop strategies, and CJK n-grams, appended in bulk to a caller's term_buffer.
+// The rules are in docs/RULES.md.
 
 #pragma once
 
 #include "snowball.hh"
 #include "unicode.hh"
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <vector>
 
 namespace analysis {
 
@@ -176,39 +182,154 @@ constexpr infix infix_of(char32_t c) noexcept {
 
 constexpr bool is_acronym_letter(char c) noexcept { return c >= 'A' && c <= 'Z'; }
 
+// Per byte: its lowercase when it is an ASCII word character; 1 when it may join or extend a
+// word (a byte of a multi-byte character, an infix, '+' or '#'); 0 when it ends one.
+inline constexpr auto ascii_word = [] {
+	std::array<unsigned char, 256> t{};
+	for (char32_t c = 0; c < 256; ++c) {
+		if (c >= 0x80 || infix_of(c).kind != infix::none || c == U'+' || c == U'#') {
+			t[c] = 1;
+		} else if (is_word_char(c)) {
+			t[c] = static_cast<unsigned char>(unicode::tolower(c));
+		}
+	}
+	return t;
+}();
+
+constexpr bool is_ascii_word(char b) noexcept { return ascii_word[static_cast<unsigned char>(b)] > 1; }
+
 }  // namespace detail
 
-struct field {
-	std::uint32_t wdf_inc = 1;
-	std::string_view prefix;
-	bool positions = true;
+// The terms of index_text calls, appended in order: their bytes back to back, and per
+// occurrence the end of its bytes, its position and whether it is a Z stem. The caller owns it
+// and reuses it: clear() keeps the memory, so once the buffer has held as many terms, adding a
+// document's terms allocates nothing.
+class term_buffer {
+public:
+	struct term {
+		std::string_view text;
+		std::uint32_t position;  // 0: none
+		bool z;                  // a stem for the field's Z twin (stem_strategy some and all_z)
+	};
+
+	class iterator {
+	public:
+		using value_type = term;
+		using difference_type = std::ptrdiff_t;
+		iterator() = default;
+		term operator*() const noexcept { return (*b_)[i_]; }
+		iterator& operator++() noexcept {
+			++i_;
+			return *this;
+		}
+		iterator operator++(int) noexcept {
+			auto it = *this;
+			++i_;
+			return it;
+		}
+		bool operator==(const iterator&) const noexcept = default;
+
+	private:
+		friend class term_buffer;
+		iterator(const term_buffer* b, std::size_t i) noexcept : b_(b), i_(i) {}
+		const term_buffer* b_ = nullptr;
+		std::size_t i_ = 0;
+	};
+
+	std::size_t size() const noexcept { return entries_.size(); }
+	bool empty() const noexcept { return entries_.empty(); }
+	term operator[](std::size_t i) const noexcept {
+		const std::size_t from = i ? entries_[i - 1].end : 0;
+		const entry& e = entries_[i];
+		return {std::string_view(bytes_.data() + from, e.end - from), e.position, e.z};
+	}
+	iterator begin() const noexcept { return {this, 0}; }
+	iterator end() const noexcept { return {this, entries_.size()}; }
+
+	// Forgets the terms and keeps the memory.
+	void clear() noexcept {
+		used_ = 0;
+		entries_.clear();
+	}
+
+private:
+	friend class term_generator;
+
+	struct entry {
+		std::size_t end;  // a term's bytes run from the previous entry's end to its own
+		std::uint32_t position;
+		bool z;
+	};
+
+	// Room for n more bytes after the terms' bytes, not yet theirs: returns where it starts.
+	char* room(std::size_t n) {
+		if (bytes_.size() - used_ < n) { bytes_.resize(std::max(2 * bytes_.size(), used_ + n)); }
+		return bytes_.data() + used_;
+	}
+	// n more bytes for the terms: returns where they go.
+	char* extend(std::size_t n) {
+		char* d = room(n);
+		used_ += n;
+		return d;
+	}
+	void append(std::string_view s) {
+		if (!s.empty()) { std::memcpy(extend(s.size()), s.data(), s.size()); }
+	}
+	std::string_view since(std::size_t start) const noexcept { return {bytes_.data() + start, used_ - start}; }
+	void add(std::uint32_t position, bool z) { entries_.push_back({used_, position, z}); }
+
+	std::vector<char> bytes_;  // [0, used_) holds the terms' bytes; the rest is room
+	std::size_t used_ = 0;
+	std::vector<entry> entries_;
+	std::string word_;  // a word off the ASCII path, as word_scanner collects it
 };
 
-// The word rules of the term generator, usable on their own: collects the word or
-// acronym at a position into text(), lowercased.
+// The word rules of the term generator, usable on their own: appends the word or acronym at a
+// position to a caller's string, lowercased.
 class word_scanner {
 public:
 	bool cjk_ngram = false;
 
-	// The most recently collected word.
-	const std::string& text() const noexcept { return text_; }
-
-	// Collects the word at p, which must start with a word character, and returns where it
+	// Appends the word at p, which must start with a word character, to out and returns where it
 	// ends. An acronym ("U.S.A.") is taken whole when one starts at p.
-	const char* scan(const char* p, const char* end) {
-		if (const char* after = acronym(p, end)) { return after; }
-		return word(p, end);
+	const char* scan(const char* p, const char* end, std::string& out) {
+		if (const char* after = acronym(p, end, out)) { return after; }
+		return word(p, end, out);
 	}
 
-	// Collects the word at p into text_ and returns where it ends.
-	const char* word(const char* p, const char* end) {
-		text_.clear();
+	// Whether the word at p is exactly the run of ASCII word characters [p, r): nothing joins,
+	// extends or makes it an acronym. True when the text ends at r or an ASCII byte that ends a
+	// word follows; false sends the word to the full rule.
+	static bool ascii_word_ends(const char* p, const char* r, const char* end) noexcept {
+		if (r == end) { return true; }
+		const char b = *r;
+		if (detail::ascii_word[static_cast<unsigned char>(b)] == 0) { return true; }
+		// A numeric infix joins two digits only; a period after a capital may make an acronym.
+		return detail::infix_of(static_cast<unsigned char>(b)).kind == detail::infix::numeric && !detail::is_digit(static_cast<unsigned char>(r[-1])) &&
+		       !(b == '.' && r - p == 1 && detail::is_acronym_letter(*p));
+	}
+
+	// Appends the word at p to out and returns where it ends. A run of ASCII word characters is
+	// appended at once and lowercased in place; every other character is decoded on its own.
+	const char* word(const char* p, const char* end, std::string& out) const {
 		const char* q = p;
-		char32_t c = unicode::next_utf8(q, end);
+		char32_t c = unicode::next_utf8(q, end);  // a word character, at [p, q)
 		for (;;) {
-			unicode::append_utf8(text_, unicode::tolower(c));
+			if (c < 0x80) {
+				const char* r = q;
+				while (r < end && detail::is_ascii_word(*r)) { ++r; }
+				const std::size_t at = out.size();
+				out.append(p, std::size_t(r - p));
+				for (char *d = out.data() + at, *e = out.data() + out.size(); d < e; ++d) {
+					*d = char(detail::ascii_word[static_cast<unsigned char>(*d)]);
+				}
+				c = static_cast<unsigned char>(r[-1]);
+				p = r;
+			} else {
+				unicode::append_utf8(out, unicode::tolower(c));
+				p = q;
+			}
 			const char32_t prev = c;
-			p = q;
 			// Skip ignorables, then continue with a word character or a valid infix.
 			for (;;) {
 				if (p == end) { return p; }
@@ -227,19 +348,20 @@ public:
 				if (r > q && is_word_char(next) && !(cjk_ngram && is_ngram_char(next))) {
 					const bool both_digits = detail::is_digit(prev) && detail::is_digit(next);
 					if (in.kind == detail::infix::letter ? !both_digits : both_digits) {
-						if (in.append) { unicode::append_utf8(text_, in.append); }
+						if (in.append) { unicode::append_utf8(out, in.append); }
 						c = next;
+						p = q;
 						q = r;
 						continue;
 					}
 				}
 			}
-			return suffix(p, end);
+			return suffix(p, end, out);
 		}
 	}
 
 	// Appends a suffix of one to three '+' or '#' at p when no word character follows it.
-	const char* suffix(const char* p, const char* end) {
+	static const char* suffix(const char* p, const char* end, std::string& out) {
 		const char* q = p;
 		while (q < end && q - p < 4 && (*q == '+' || *q == '#')) { ++q; }
 		if (q == p || q - p > 3) { return p; }
@@ -247,7 +369,7 @@ public:
 			const char* r = q;
 			if (is_word_char(unicode::next_utf8(r, end))) { return p; }
 		}
-		text_.append(p, q);
+		out.append(p, q);
 		return q;
 	}
 
@@ -256,17 +378,14 @@ public:
 	void reset() noexcept { fail_from_ = fail_to_ = fail_end_ = nullptr; }
 
 	// An acronym: single ASCII capitals separated by periods ("U.S.A.", "A.B"), not
-	// followed by a word character. Collects it into text_ and returns where it ends.
-	const char* acronym(const char* p, const char* end) {
+	// followed by a word character. Appends it to out and returns where it ends; appends
+	// nothing and returns nullptr when there is none.
+	const char* acronym(const char* p, const char* end, std::string& out) {
 		if (end - p < 3 || !detail::is_acronym_letter(p[0]) || p[1] != '.' || !detail::is_acronym_letter(p[2])) { return nullptr; }
 		// Every start on a chain that failed fails the same way: scan the chain once.
 		if (end == fail_end_ && p >= fail_from_ && p < fail_to_ && (p - fail_from_) % 2 == 0) { return nullptr; }
-		text_.assign(1, char(p[0] - 'A' + 'a'));
 		const char* q = p + 1;
-		while (end - q >= 2 && q[0] == '.' && detail::is_acronym_letter(q[1])) {
-			text_.push_back(char(q[1] - 'A' + 'a'));
-			q += 2;
-		}
+		while (end - q >= 2 && q[0] == '.' && detail::is_acronym_letter(q[1])) { q += 2; }
 		const char* const chain_end = q;
 		if (q < end && *q == '.') { ++q; }
 		if (q < end) {
@@ -278,11 +397,11 @@ public:
 				return nullptr;
 			}
 		}
+		for (const char* l = p; l < chain_end; l += 2) { out.push_back(char(*l - 'A' + 'a')); }
 		return q;
 	}
 
 private:
-	std::string text_;
 	const char* fail_from_ = nullptr;  // the last failed acronym chain [from, to) in a text ending at end
 	const char* fail_to_ = nullptr;
 	const char* fail_end_ = nullptr;
@@ -293,6 +412,7 @@ public:
 	stem_strategy stem = stem_strategy::some;
 	stop_strategy stop = stop_strategy::stemmed;
 	bool cjk_ngram = false;
+	bool positions = true;             // false: no term takes a position
 	std::size_t max_word_length = 64;  // in bytes, after lowercasing; longer words are dropped
 	snowball::stemmer* stemmer = nullptr;
 	const analysis::stopper* stop_words = nullptr;
@@ -301,97 +421,129 @@ public:
 	void set_termpos(std::uint32_t pos) noexcept { termpos_ = pos; }
 	void increase_termpos(std::uint32_t delta = 100) noexcept { termpos_ += delta; }
 
-	// Calls sink(std::string_view term, std::uint32_t wdf_inc, std::uint32_t position) for
-	// each term; position 0 means the term has no position. Positions continue from
-	// termpos().
-	template <class Sink>
-	void index_text(std::string_view text, Sink&& sink, const field& f = {}) {
+	// Appends the terms of text to out, one per occurrence, in order; out keeps what it held.
+	// Positions continue from termpos().
+	void index_text(std::string_view text, term_buffer& out) {
 		if ((stem == stem_strategy::all || stem == stem_strategy::all_z) && !stemmer) { return; }
 		scanner_.cjk_ngram = cjk_ngram;
 		scanner_.reset();
 		const char* p = text.data();
 		const char* const end = p + text.size();
 		while (p < end) {
-			const char* q = p;
-			const char32_t c = unicode::next_utf8(q, end);
-			if (!is_word_char(c)) {
-				p = q;
-			} else if (cjk_ngram && is_ngram_char(c)) {
-				p = ngrams(p, end, sink, f);
+			if (static_cast<unsigned char>(*p) < 0x80) {
+				if (!detail::is_ascii_word(*p)) {
+					++p;
+					continue;
+				}
+				// ASCII word bytes, lowercased into the buffer's room as they are classified; kept
+				// when nothing joins the word, else the full rule rewrites them.
+				char* const d0 = out.room(std::size_t(end - p));
+				char* d = d0;
+				const char* r = p;
+				for (unsigned char l = detail::ascii_word[static_cast<unsigned char>(*r)];;) {
+					*d++ = char(l);
+					if (++r == end) { break; }
+					l = detail::ascii_word[static_cast<unsigned char>(*r)];
+					if (l <= 1) { break; }
+				}
+				if (word_scanner::ascii_word_ends(p, r, end)) {
+					const std::size_t start = out.used_;
+					out.used_ += std::size_t(d - d0);
+					p = r;
+					emit(out, start, true);
+					continue;
+				}
 			} else {
-				p = scanner_.scan(p, end);
-				emit(scanner_.text(), true, sink, f);
+				const char* q = p;
+				const char32_t c = unicode::next_utf8(q, end);
+				if (!is_word_char(c)) {
+					p = q;
+					continue;
+				}
+				if (cjk_ngram && is_ngram_char(c)) {
+					p = ngrams(p, end, out);
+					continue;
+				}
 			}
+			out.word_.clear();
+			p = scanner_.scan(p, end, out.word_);
+			const std::size_t start = out.used_;
+			out.append(out.word_);
+			emit(out, start, true);
 		}
 	}
 
 private:
-	// Emits a run of n-gram characters as positional unigrams and positionless bigrams.
-	template <class Sink>
-	const char* ngrams(const char* p, const char* end, Sink& sink, const field& f) {
-		prev_.clear();
+	// Appends a run of n-gram characters as positional unigrams and positionless bigrams.
+	const char* ngrams(const char* p, const char* end, term_buffer& out) {
+		char prev[4], cur[4];
+		std::size_t prev_n = 0;
 		while (p < end) {
 			const char* q = p;
 			const char32_t c = unicode::next_utf8(q, end);
 			if (!is_word_char(c) || !is_ngram_char(c)) { break; }
-			word_.clear();
-			unicode::append_utf8(word_, unicode::tolower(c));
-			emit(word_, true, sink, f);
-			if (!prev_.empty()) {
-				prev_ += word_;
-				emit(prev_, false, sink, f);
+			out.word_.clear();
+			unicode::append_utf8(out.word_, unicode::tolower(c));
+			const std::size_t n = out.word_.size();
+			std::memcpy(cur, out.word_.data(), n);
+			std::size_t start = out.used_;
+			out.append(out.word_);
+			emit(out, start, true);
+			if (prev_n) {
+				start = out.used_;
+				char* d = out.extend(prev_n + n);
+				std::memcpy(d, prev, prev_n);
+				std::memcpy(d + prev_n, cur, n);
+				emit(out, start, false);
 			}
-			prev_ = word_;
+			std::memcpy(prev, cur, n);
+			prev_n = n;
 			p = q;
 		}
 		return p;
 	}
 
-	template <class Sink>
-	void emit(const std::string& word, bool positional, Sink& sink, const field& f) {
-		if (word.size() > max_word_length) { return; }
-		const bool stopped = stop != stop_strategy::none && stop_words && (*stop_words)(word);
-		if (stopped && stop == stop_strategy::all) { return; }
-		const std::uint32_t pos = positional && f.positions ? ++termpos_ : 0;
-		switch (stem) {
-			case stem_strategy::none:
-				sink(term(f.prefix, word), f.wdf_inc, pos);
-				break;
-			case stem_strategy::some: {
-				sink(term(f.prefix, word), f.wdf_inc, pos);
-				if (stemmer && !stopped) {
-					const char* q = word.data();
-					if (unicode::is_letter(unicode::next_utf8(q, word.data() + word.size()))) {
-						sink(term("Z", f.prefix, (*stemmer)(word)), f.wdf_inc, 0);
-					}
-				}
-				break;
-			}
-			case stem_strategy::all:
-				sink(term(f.prefix, (*stemmer)(word)), f.wdf_inc, pos);
-				break;
-			case stem_strategy::all_z:
-				sink(term("Z", f.prefix, (*stemmer)(word)), f.wdf_inc, pos);
-				break;
+	// Makes the word appended to out since start into its terms, or drops it.
+	void emit(term_buffer& out, std::size_t start, bool positional) {
+		const std::string_view word = out.since(start);
+		if (word.size() > max_word_length) {
+			out.used_ = start;
+			return;
 		}
+		const bool stopped = stop != stop_strategy::none && stop_words && (*stop_words)(word);
+		if (stopped && stop == stop_strategy::all) {
+			out.used_ = start;
+			return;
+		}
+		const std::uint32_t pos = positional && positions ? ++termpos_ : 0;
+		if (stem == stem_strategy::none || (stem == stem_strategy::some && (!stemmer || stopped))) {
+			out.add(pos, false);
+			return;
+		}
+		stems(out, start, pos);
 	}
 
-	std::string_view term(std::string_view prefix, std::string_view word) {
-		if (prefix.empty()) { return word; }
-		term_.assign(prefix);
-		term_ += word;
-		return term_;
-	}
-	std::string_view term(std::string_view z, std::string_view prefix, std::string_view word) {
-		term_.assign(z);
-		term_ += prefix;
-		term_ += word;
-		return term_;
+	// The terms of a word the stemmer sees: under some the word and, when it starts with a
+	// letter, its positionless Z stem; under all and all_z the stem alone.
+	void stems(term_buffer& out, std::size_t start, std::uint32_t pos) {
+		const std::string_view word = out.since(start);
+		if (stem == stem_strategy::some) {
+			out.add(pos, false);
+			const char* q = word.data();
+			if (unicode::is_letter(unicode::next_utf8(q, word.data() + word.size()))) {
+				out.append((*stemmer)(word));
+				out.add(0, true);
+			}
+			return;
+		}
+		const std::string_view s = (*stemmer)(word);
+		out.used_ = start;
+		out.append(s);
+		out.add(pos, stem == stem_strategy::all_z);
 	}
 
 	std::uint32_t termpos_ = 0;
 	word_scanner scanner_;
-	std::string word_, prev_, term_;
 };
 
 }  // namespace analysis

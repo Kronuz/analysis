@@ -3,7 +3,7 @@
 //
 // speed (default): into a per-document map of terms to wdf and positions (what a
 //   Xapian::Document holds); reports MB/s and ns per term for STEM_NONE and STEM_SOME.
-// tokenize: the tokenizer alone, each term consumed and dropped; reports thread CPU ns per
+// tokenize: the tokenizer alone, into a reused buffer, each term read; reports thread CPU ns per
 //   document, best of five passes, for Xapiand's configuration (stem_strategy::some without a
 //   stemmer or stop words) and for an English stemmer with stop words.
 // digest: one FNV-1a 64 digest per configuration of every term occurrence (term with its prefix,
@@ -54,10 +54,25 @@ struct field_config {
 	bool positions = true;
 };
 
-// Indexes text with g, calling each(term, wdf, position) per term occurrence.
+// Indexes text with g, calling each(term, wdf, position) per term occurrence: the terms land in
+// one reused buffer, then each is read back as Xapian's term ("Z" + prefix + stem for a Z stem).
 template <class Each>
 static void index(analysis::term_generator& g, std::string_view text, const field_config& f, Each&& each) {
-	g.index_text(text, each, {f.wdf_inc, f.prefix, f.positions});
+	static analysis::term_buffer buf;
+	static std::string term;
+	buf.clear();
+	g.positions = f.positions;
+	g.index_text(text, buf);
+	if (f.prefix.empty()) {
+		for (const auto t : buf) { each(t.z ? (term.assign("Z") += t.text, std::string_view(term)) : t.text, f.wdf_inc, t.position); }
+		return;
+	}
+	for (const auto t : buf) {
+		term.assign(t.z ? "Z" : "");
+		term += f.prefix;
+		term += t.text;
+		each(std::string_view(term), f.wdf_inc, t.position);
+	}
 }
 
 struct fnv {
@@ -74,6 +89,7 @@ static int tokenize(const std::vector<std::string>& docs, std::size_t bytes) {
 		const bool en = config[0] == 'e';
 		std::size_t terms = 0, sum = 0;
 		double best = 1e300;
+		analysis::term_buffer buf;  // the caller's, reused
 		for (int pass = 0; pass < 6; ++pass) {  // the first warms the caches
 			terms = 0;
 			const double t0 = thread_cpu_seconds();
@@ -83,10 +99,10 @@ static int tokenize(const std::vector<std::string>& docs, std::size_t bytes) {
 					g.stemmer = &english;
 					g.stop_words = &stop_words;
 				}
-				index(g, d, {}, [&](std::string_view term, std::uint32_t wdf, std::uint32_t pos) {
-					sum += term.size() + wdf + pos;
-					++terms;
-				});
+				buf.clear();
+				g.index_text(d, buf);
+				for (const auto t : buf) { sum += t.text.size() + 1 + t.position + t.z; }
+				terms += buf.size();
 			}
 			const double t = thread_cpu_seconds() - t0;
 			if (pass) { best = std::min(best, t); }

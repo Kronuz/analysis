@@ -27,7 +27,8 @@ reproduced here without its source.
 - **Stemming**: `none` indexes the word; `some` adds a positionless `Z` + prefix +
   stem when the word starts with a letter; `all` indexes the stem; `all_z` indexes
   `Z` + prefix + stem. Without a stemmer, `some` adds nothing and `all` and `all_z`
-  index nothing at all.
+  index nothing at all. The buffer holds the stem with its `z` flag; the caller adds
+  `Z` and the prefix (or routes it to the field's `Z` twin).
 - **Stopping**: `all` drops a stop word with no position; `stemmed` drops only the
   `Z` stem under `some`; `none` drops nothing.
 - **CJK n-grams** (`cjk_ngram`): word characters in the Chinese, Japanese, Korean,

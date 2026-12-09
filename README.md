@@ -41,17 +41,20 @@ iterator does, with no ICU at runtime, in a small compiled library ([CJK words](
 
 int main() {
 	snowball::stemmer english("english");
-	analysis::term_generator g;   // stem_strategy::some: terms plus Z-prefixed stems
+	analysis::term_generator g;   // stem_strategy::some: terms plus Z stems
 	g.stemmer = &english;
-	g.index_text("The quick brown foxes", [](std::string_view term, std::uint32_t wdf, std::uint32_t pos) {
-		std::printf("%.*s@%u ", int(term.size()), term.data(), pos);
-	});
+	analysis::term_buffer terms;  // the caller's, reused: clear() keeps its memory
+	g.index_text("The quick brown foxes", terms);
+	for (const auto t : terms) {
+		std::printf("%s%.*s@%u ", t.z ? "Z" : "", int(t.text.size()), t.text.data(), t.position);
+	}
 	// the@1 Zthe@0 quick@2 Zquick@0 brown@3 Zbrown@0 foxes@4 Zfox@0
 }
 ```
 
-The sink receives each term occurrence with its wdf increment and its position (0 for
-none). [docs/API.md](docs/API.md) covers the strategies, fields and `word_scanner`.
+`index_text` appends each term occurrence to the buffer: its bytes, its position (0 for none) and
+whether it is a `Z` stem. Once the buffer has held a document's terms, indexing another as large
+allocates nothing. [docs/API.md](docs/API.md) covers the strategies, the buffer and `word_scanner`.
 
 ## 🀄 CJK words
 

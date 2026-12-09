@@ -1,5 +1,6 @@
 // analysis: Xapian TermGenerator vectors (termgen.jsonl, termgen-xapiand.jsonl) and the
-// per-code-point sweeps (chars.txt, infix.txt) recorded by strata-oracle, in argv[1].
+// per-code-point sweeps (chars.txt, infix.txt) recorded by strata-oracle, in argv[1]; the
+// term buffer's append, reuse and allocation contract.
 #include "analysis.hh"
 #include "json.hh"
 
@@ -8,11 +9,23 @@
 #include <cstdlib>
 #include <fstream>
 #include <map>
+#include <new>
 #include <set>
 #include <sstream>
 #include <string>
 #include <variant>
 #include <vector>
+
+// Every allocation of the program, counted.
+static std::size_t allocations = 0;
+
+void* operator new(std::size_t n) {
+	++allocations;
+	if (void* p = std::malloc(n ? n : 1)) { return p; }
+	throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 static int failures = 0;
 #define CHECK(cond) \
@@ -27,14 +40,31 @@ using test_json::parse;
 
 using termlist = std::map<std::string, std::pair<std::uint32_t, std::vector<std::uint32_t>>>;
 
-termlist run(analysis::term_generator& g, std::string_view text, const analysis::field& f = {}) {
+// A field as Xapian's TermGenerator takes it: the caller applies the wdf increment and the
+// prefix, and a Z stem's term is "Z" + prefix + stem.
+struct field_config {
+	std::uint32_t wdf_inc = 1;
+	std::string prefix;
+	bool positions = true;
+};
+
+termlist run(analysis::term_generator& g, std::string_view text, const field_config& f = {}) {
+	analysis::term_buffer terms;
+	g.positions = f.positions;
+	g.index_text(text, terms);
 	termlist out;
-	g.index_text(text, [&](std::string_view term, std::uint32_t wdf, std::uint32_t pos) {
-		auto& t = out[std::string(term)];
-		t.first += wdf;
-		if (pos) { t.second.push_back(pos); }
-	}, f);
+	for (const auto t : terms) {
+		auto& e = out[(t.z ? "Z" : "") + f.prefix + std::string(t.text)];
+		e.first += f.wdf_inc;
+		if (t.position) { e.second.push_back(t.position); }
+	}
 	return out;
+}
+
+std::string show(const analysis::term_buffer& terms) {
+	std::string s;
+	for (const auto t : terms) { s += (s.empty() ? "" : " ") + std::string(t.z ? "Z" : "") + std::string(t.text) + "@" + std::to_string(t.position); }
+	return s;
 }
 
 termlist expected(const json& terms) {
@@ -118,7 +148,7 @@ int main(int argc, char** argv) {
 		g.stop = analysis::stop_strategy(int(r["stop"].num()));
 		if (r["stemmer"].boolean()) { g.stemmer = &english; }
 		if (r["config"].str() != "defaults") { g.stop_words = &stop_words; }
-		analysis::field f{std::uint32_t(r["wdf_inc"].num()), r["prefix"].str(), r["positions"].boolean()};
+		const field_config f{std::uint32_t(r["wdf_inc"].num()), r["prefix"].str(), r["positions"].boolean()};
 		auto got = run(g, r["text"].str(), f);
 		auto want = expected(r["terms"]);
 		if (got != want || g.termpos() != std::uint32_t(r["termpos"].num())) {
@@ -209,10 +239,11 @@ int main(int argc, char** argv) {
 		while (p < end) {
 			const char* q = p;
 			if (!analysis::is_word_char(unicode::next_utf8(q, end))) { p = q; continue; }
-			p = ws.scan(p, end);
-			got.push_back(ws.text());
+			std::string w = "<";
+			p = ws.scan(p, end, w);
+			got.push_back(w);
 		}
-		CHECK((got == std::vector<std::string>{"obama's", "usa", "c++", "x"}));
+		CHECK((got == std::vector<std::string>{"<obama's", "<usa", "<c++", "<x"}));
 	}
 
 	// Acronym chains: scanning is linear and yields the words of an unmemoized walk.
@@ -221,10 +252,10 @@ int main(int argc, char** argv) {
 		auto reference = [](const char* p, const char* end, std::string& out) -> const char* {
 			auto up = [](char c) { return c >= 'A' && c <= 'Z'; };
 			if (end - p < 3 || !up(p[0]) || p[1] != '.' || !up(p[2])) { return nullptr; }
-			out.assign(1, char(p[0] - 'A' + 'a'));
+			std::string acr(1, char(p[0] - 'A' + 'a'));
 			const char* q = p + 1;
 			while (end - q >= 2 && q[0] == '.' && up(q[1])) {
-				out.push_back(char(q[1] - 'A' + 'a'));
+				acr.push_back(char(q[1] - 'A' + 'a'));
 				q += 2;
 			}
 			if (q < end && *q == '.') { ++q; }
@@ -232,25 +263,23 @@ int main(int argc, char** argv) {
 				const char* r = q;
 				if (analysis::is_word_char(unicode::next_utf8(r, end))) { return nullptr; }
 			}
+			out += acr;
 			return q;
 		};
 		auto words = [&](const std::string& in, bool memo) {
 			analysis::word_scanner ws, plain;
-			std::string out, acr;
+			std::string out;
 			const char* p = in.data();
 			const char* const end = p + in.size();
 			while (p < end) {
 				const char* q = p;
 				if (!analysis::is_word_char(unicode::next_utf8(q, end))) { p = q; continue; }
 				if (memo) {
-					p = ws.scan(p, end);
-					out += ws.text();
-				} else if (const char* r = reference(p, end, acr)) {
+					p = ws.scan(p, end, out);
+				} else if (const char* r = reference(p, end, out)) {
 					p = r;
-					out += acr;
 				} else {
-					p = plain.word(p, end);
-					out += plain.text();
+					p = plain.word(p, end, out);
 				}
 				out += '|';
 			}
@@ -273,14 +302,99 @@ int main(int argc, char** argv) {
 		while (chain.size() < 65536) { chain += "A."; }
 		chain += "x";
 		const auto t0 = clock::now();
-		std::size_t terms = 0;
 		analysis::term_generator tg;
 		tg.stem = analysis::stem_strategy::none;
-		tg.index_text(chain, [&](std::string_view, std::uint32_t, std::uint32_t) { ++terms; });
+		analysis::term_buffer buf;
+		tg.index_text(chain, buf);
+		const std::size_t terms = buf.size();
 		const double secs = std::chrono::duration<double>(clock::now() - t0).count();
 		CHECK(terms == 32768 + 1);   // a, a, ... and x
 		CHECK(secs < 0.5);  // the quadratic walk took 1.9 s here
 		if (secs >= 0.5) { std::fprintf(stderr, "acronym chain of 64 KiB: %.3f s\n", secs); }
+	}
+
+	// The buffer: index_text appends, terms view the buffer's bytes, stems are flagged Z.
+	{
+		analysis::term_generator tg;
+		tg.stemmer = &english;
+		analysis::term_buffer buf;
+		tg.index_text("Foxes RAN", buf);
+		CHECK(show(buf) == "foxes@1 Zfox@0 ran@2 Zran@0");
+		tg.index_text("the 3.14", buf);
+		CHECK(show(buf) == "foxes@1 Zfox@0 ran@2 Zran@0 the@3 Zthe@0 3.14@4");
+		CHECK(buf.size() == 7 && buf[4].text == "the" && buf[1].z && !buf[6].z);
+		buf.clear();
+		CHECK(buf.empty() && buf.begin() == buf.end());
+		tg.positions = false;
+		tg.stem = analysis::stem_strategy::all_z;
+		tg.index_text("Foxes", buf);
+		CHECK(show(buf) == "Zfox@0");
+	}
+
+	// Dropped words leave no bytes: a too-long word and stop words drop between kept terms.
+	{
+		analysis::term_generator tg;
+		tg.stem = analysis::stem_strategy::none;
+		tg.stop = analysis::stop_strategy::all;
+		tg.stop_words = &stop_words;
+		analysis::term_buffer buf;
+		tg.index_text("Alpha " + std::string(65, 'x') + " the BETA of gamma", buf);
+		CHECK(show(buf) == "alpha@1 beta@2 gamma@3");
+	}
+
+	// The ASCII path equals the scanner's full rule: random texts over infixes, suffixes,
+	// acronyms, digits, and a non-ASCII letter, word by word.
+	{
+		const std::string alphabet[] = {"a", "B", "Z", "7", "0", "_", ".", ",", ";", "&", "'", "+", "#", " ", "-", "\xC3\x89", "\xE2\x80\x8D", "\xE2\x80\x99", "\xFF"};
+		std::uint32_t seed = 54321;
+		for (int i = 0; i < 50000 && !failures; ++i) {
+			std::string in;
+			for (std::size_t n = 1 + seed % 24; n--;) {
+				seed = seed * 1664525u + 1013904223u;
+				in += alphabet[(seed >> 16) % std::size(alphabet)];
+			}
+			analysis::word_scanner ws;
+			std::string want, w;
+			for (const char *p = in.data(), *end = p + in.size(); p < end;) {
+				const char* q = p;
+				if (!analysis::is_word_char(unicode::next_utf8(q, end))) { p = q; continue; }
+				w.clear();
+				p = ws.scan(p, end, w);
+				want += w + "|";
+			}
+			analysis::term_generator tg;
+			tg.stem = analysis::stem_strategy::none;
+			analysis::term_buffer buf;
+			tg.index_text(in, buf);
+			std::string got;
+			for (const auto t : buf) { got += std::string(t.text) + "|"; }
+			CHECK(got == want);
+			if (got != want) { std::fprintf(stderr, "input: %s\n  got: %s\n want: %s\n", in.c_str(), got.c_str(), want.c_str()); }
+		}
+	}
+
+	// No per-token allocation: once the buffer has held a text's terms, indexing it again into
+	// the cleared buffer, with a new generator each time, allocates nothing.
+	{
+		const std::string text = "The quick brown FOXES jumped over U.S.A. 3,141.59 c++ o'clock "
+		                         "na\xC3\xAFve \xCE\x9A\xCE\xB1\xCE\xBB\xCE\xB7 \xE4\xB8\xAD\xE6\x96\x87\xE5\xAD\x97 "
+		                         "\xE6\x97\xA5\xE6\x9C\xAC caf\xE9 " + std::string(80, 'z') + " the end";
+		analysis::term_buffer buf;
+		auto index = [&] {
+			analysis::term_generator tg;
+			tg.cjk_ngram = true;
+			tg.stemmer = &english;
+			tg.stop_words = &stop_words;
+			buf.clear();
+			tg.index_text(text, buf);
+		};
+		index();
+		const std::size_t terms = buf.size();
+		const std::size_t before = allocations;
+		for (int i = 0; i < 3; ++i) { index(); }
+		CHECK(allocations == before);
+		CHECK(terms > 30 && buf.size() == terms);
+		if (allocations != before) { std::fprintf(stderr, "%zu allocations for %zu terms\n", allocations - before, 3 * terms); }
 	}
 
 	std::printf("analysis: %zu vectors, %zu code points: %s\n", vectors, code_points, failures ? "FAILED" : "ok");
